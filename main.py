@@ -30,6 +30,12 @@ TASK_STATES = {"pending", "queued", "running", "waiting_for_input", "completed",
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
+class _Cur:
+    def __init__(self, cur, lastrowid=None): self.cur = cur; self.lastrowid = lastrowid; self.rowcount = cur.rowcount
+    def fetchone(self): return self.cur.fetchone()
+    def fetchall(self): return self.cur.fetchall()
+    def __iter__(self): return iter(self.cur.fetchall())
+
 class _PG:
     """Thin adapter so the same SQL runs on Postgres (persistent) or SQLite (tests, local)."""
     def __init__(self, conn): self.c = conn
@@ -39,9 +45,10 @@ class _PG:
         is_ins = sql.lstrip().upper().startswith("INSERT")
         if is_ins and "RETURNING" not in sql.upper() and not sql.lstrip().upper().startswith("INSERT INTO DEVICES"): sql += " RETURNING id"
         cur.execute(sql, tuple(params))
+        lid = None
         if is_ins and "RETURNING id" in sql:
-            row = cur.fetchone(); cur.lastrowid = row["id"] if row else None
-        return cur
+            row = cur.fetchone(); lid = row["id"] if row else None
+        return _Cur(cur, lid)
     def commit(self): self.c.commit()
     def close(self): self.c.close()
 
