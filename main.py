@@ -13,6 +13,8 @@ DB_PATH = os.environ.get("AETHER_DB", "aether.db")
 SECRET = os.environ.get("AETHER_SECRET") or secrets.token_hex(32)  # set AETHER_SECRET in production so sessions survive restarts
 SESSION_SECONDS = 60 * 60 * 24 * 7
 app = FastAPI(title="AETHER", version="0.3.0")
+from fastapi.middleware.cors import CORSMiddleware
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"], allow_credentials=False)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), salt TEXT, hash TEXT, created REAL);
