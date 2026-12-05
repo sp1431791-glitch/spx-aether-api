@@ -1,0 +1,165 @@
+"""AETHER backend, Phase 1 foundation + Phase 3 memory + Phase 5 delegation records.
+Owner sign-in, SQLite schema, append-only audit log, health check, owner-approved memory,
+approval inbox, task records, Stop All, provider-independent chat gateway.
+Secrets come from environment variables only. Nothing here talks to Hermes: delegation is recorded
+as 'blocked: not connected' until a verified connector exists."""
+import base64, hashlib, hmac, json, os, secrets, sqlite3, time
+from typing import Optional
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel
+import httpx
+
+DB_PATH = os.environ.get("AETHER_DB", "aether.db")
+SECRET = os.environ.get("AETHER_SECRET") or secrets.token_hex(32)  # set AETHER_SECRET in production so sessions survive restarts
+SESSION_SECONDS = 60 * 60 * 24 * 7
+app = FastAPI(title="AETHER", version="0.3.0")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS owner(id INTEGER PRIMARY KEY CHECK(id=1), salt TEXT, hash TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT, kind TEXT, created REAL, revoked INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, actor TEXT, action TEXT, target TEXT, approved_by TEXT, result TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS memory(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, text TEXT, source TEXT, confidence TEXT, pinned INTEGER DEFAULT 0, archived INTEGER DEFAULT 0, created REAL);
+CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, payload TEXT, status TEXT DEFAULT 'pending', created REAL);
+CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, agent TEXT, state TEXT, detail TEXT, created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, role TEXT, text TEXT, ts REAL);
+"""
+MEMORY_KINDS = {"personal", "project", "conversation", "long_term"}
+TASK_STATES = {"pending", "queued", "running", "waiting_for_input", "completed", "failed", "cancelled", "blocked"}
+
+def db():
+    c = sqlite3.connect(DB_PATH); c.row_factory = sqlite3.Row; c.executescript(SCHEMA); return c
+
+def audit(c, actor, action, target="", approved_by="", result="ok", detail=""):
+    c.execute("INSERT INTO audit(ts,actor,action,target,approved_by,result,detail) VALUES(?,?,?,?,?,?,?)", (time.time(), actor, action, target, approved_by, result, detail)); c.commit()
+
+def _hash(pw, salt): return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+def _sign(p: str) -> str: return hmac.new(SECRET.encode(), p.encode(), hashlib.sha256).hexdigest()
+def make_token(device_id: str) -> str:
+    body = base64.urlsafe_b64encode(json.dumps({"d": device_id, "e": int(time.time()) + SESSION_SECONDS}).encode()).decode()
+    return body + "." + _sign(body)
+def owner(authorization: Optional[str] = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401, "Sign in required")
+    tok = authorization[7:]
+    try: body, sig = tok.rsplit(".", 1)
+    except ValueError: raise HTTPException(401, "Bad token")
+    if not hmac.compare_digest(sig, _sign(body)): raise HTTPException(401, "Bad token")
+    p = json.loads(base64.urlsafe_b64decode(body))
+    if p["e"] < time.time(): raise HTTPException(401, "Session expired")
+    c = db(); d = c.execute("SELECT revoked FROM devices WHERE id=?", (p["d"],)).fetchone(); c.close()
+    if not d or d["revoked"]: raise HTTPException(401, "Device revoked")
+    return p["d"]
+
+class Setup(BaseModel): password: str; device_name: str = "device"; kind: str = "android"
+class Login(BaseModel): password: str; device_name: str = "device"; kind: str = "android"
+
+@app.get("/health")
+def health():
+    c = db(); n = c.execute("SELECT COUNT(*) n FROM owner").fetchone()["n"]; c.close()
+    return {"status": "ok", "version": app.version, "owner_set": bool(n), "components": {"database": "ok", "hermes": "not_connected", "stt_tts": "on_device_only", "llm": "configured" if os.environ.get("AETHER_LLM_URL") else "free_default"}}
+
+def _new_device(c, name, kind):
+    did = secrets.token_hex(8); c.execute("INSERT INTO devices VALUES(?,?,?,?,0)", (did, name, kind, time.time())); c.commit(); return did
+
+@app.post("/auth/setup")
+def setup(b: Setup):
+    if len(b.password) < 10: raise HTTPException(400, "Password must be at least 10 characters")
+    c = db()
+    if c.execute("SELECT 1 FROM owner").fetchone(): c.close(); raise HTTPException(409, "Owner already set")
+    salt = secrets.token_hex(16); c.execute("INSERT INTO owner VALUES(1,?,?,?)", (salt, _hash(b.password, salt), time.time())); c.commit()
+    did = _new_device(c, b.device_name, b.kind); audit(c, "owner", "owner.setup", did); c.close()
+    return {"token": make_token(did), "device_id": did}
+
+_fails = {}
+@app.post("/auth/login")
+def login(b: Login):
+    now = time.time(); f = [t for t in _fails.get("x", []) if now - t < 300]
+    if len(f) >= 5: raise HTTPException(429, "Too many attempts. Wait 5 minutes")
+    c = db(); o = c.execute("SELECT * FROM owner").fetchone()
+    if not o or not hmac.compare_digest(_hash(b.password, o["salt"]), o["hash"]):
+        f.append(now); _fails["x"] = f; audit(c, "unknown", "auth.login", result="denied"); c.close(); raise HTTPException(401, "Wrong password")
+    _fails["x"] = []; did = _new_device(c, b.device_name, b.kind); audit(c, "owner", "auth.login", did); c.close()
+    return {"token": make_token(did), "device_id": did}
+
+@app.get("/devices")
+def devices(_=Depends(owner)):
+    c = db(); r = [dict(x) for x in c.execute("SELECT * FROM devices")]; c.close(); return r
+
+@app.post("/devices/{did}/revoke")
+def revoke(did: str, me=Depends(owner)):
+    c = db(); c.execute("UPDATE devices SET revoked=1 WHERE id=?", (did,)); audit(c, "owner", "device.revoke", did, approved_by=me); c.close(); return {"revoked": did}
+
+@app.get("/audit")
+def get_audit(limit: int = 100, _=Depends(owner)):
+    c = db(); r = [dict(x) for x in c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT ?", (min(limit, 500),))]; c.close(); return r
+
+# ---- memory: nothing is saved without the owner's approval ----
+class MemIn(BaseModel): kind: str; text: str; source: str; confidence: str = "high"
+@app.post("/memory/propose")
+def propose(m: MemIn, _=Depends(owner)):
+    if m.kind not in MEMORY_KINDS: raise HTTPException(400, "Unknown memory kind")
+    if not m.source.strip(): raise HTTPException(400, "A memory needs a source")
+    c = db(); cur = c.execute("INSERT INTO proposals(kind,payload,created) VALUES('memory',?,?)", (m.model_dump_json(), time.time())); c.commit(); pid = cur.lastrowid
+    audit(c, "aether", "memory.propose", str(pid)); c.close(); return {"proposal_id": pid, "status": "pending"}
+@app.get("/approvals")
+def approvals(_=Depends(owner)):
+    c = db(); r = [dict(x) for x in c.execute("SELECT * FROM proposals WHERE status='pending'")]; c.close(); return r
+@app.post("/approvals/{pid}/{decision}")
+def decide(pid: int, decision: str, me=Depends(owner)):
+    if decision not in ("approve", "reject"): raise HTTPException(400, "approve or reject")
+    c = db(); p = c.execute("SELECT * FROM proposals WHERE id=? AND status='pending'", (pid,)).fetchone()
+    if not p: c.close(); raise HTTPException(404, "No pending proposal")
+    out = None
+    if decision == "approve" and p["kind"] == "memory":
+        m = json.loads(p["payload"]); cur = c.execute("INSERT INTO memory(kind,text,source,confidence,created) VALUES(?,?,?,?,?)", (m["kind"], m["text"], m["source"], m["confidence"], time.time())); out = cur.lastrowid
+    c.execute("UPDATE proposals SET status=? WHERE id=?", ("approved" if decision == "approve" else "rejected", pid)); audit(c, "owner", f"proposal.{decision}", str(pid), approved_by=me); c.close()
+    return {"proposal_id": pid, "status": decision + "d" if decision == "reject" else "approved", "memory_id": out}
+@app.get("/memory")
+def memory(q: str = "", include_archived: bool = False, _=Depends(owner)):
+    c = db(); sql = "SELECT * FROM memory WHERE text LIKE ?" + ("" if include_archived else " AND archived=0") + " ORDER BY pinned DESC, id DESC"
+    r = [dict(x) for x in c.execute(sql, (f"%{q}%",))]; c.close(); return r
+class MemEdit(BaseModel): text: Optional[str] = None; pinned: Optional[bool] = None; archived: Optional[bool] = None
+@app.patch("/memory/{mid}")
+def edit_memory(mid: int, b: MemEdit, me=Depends(owner)):
+    c = db()
+    if not c.execute("SELECT 1 FROM memory WHERE id=?", (mid,)).fetchone(): c.close(); raise HTTPException(404, "Not found")
+    for k, v in b.model_dump(exclude_none=True).items(): c.execute(f"UPDATE memory SET {k}=? WHERE id=?", (int(v) if isinstance(v, bool) else v, mid))
+    audit(c, "owner", "memory.edit", str(mid), approved_by=me); c.close(); return {"ok": True}
+@app.delete("/memory/{mid}")
+def del_memory(mid: int, me=Depends(owner)):
+    c = db(); c.execute("DELETE FROM memory WHERE id=?", (mid,)); audit(c, "owner", "memory.delete", str(mid), approved_by=me); c.close(); return {"deleted": mid}
+@app.get("/memory/export")
+def export_memory(_=Depends(owner)):
+    c = db(); r = [dict(x) for x in c.execute("SELECT * FROM memory")]; c.close(); return {"items": r}
+
+# ---- tasks, delegation records, Stop All ----
+class TaskIn(BaseModel): title: str; agent: str = "aether_master"
+@app.post("/tasks")
+def new_task(t: TaskIn, me=Depends(owner)):
+    c = db(); now = time.time(); cur = c.execute("INSERT INTO tasks(title,agent,state,created,updated) VALUES(?,?,?,?,?)", (t.title, t.agent, "queued", now, now)); audit(c, t.agent, "task.create", str(cur.lastrowid)); c.commit(); i = cur.lastrowid; c.close(); return {"id": i, "state": "queued"}
+@app.get("/tasks")
+def tasks(_=Depends(owner)):
+    c = db(); r = [dict(x) for x in c.execute("SELECT * FROM tasks ORDER BY id DESC")]; c.close(); return r
+@app.post("/delegate/hermes")
+def delegate(t: TaskIn, me=Depends(owner)):
+    """Never fakes success: no verified Hermes connector exists, so the task is recorded as blocked."""
+    c = db(); now = time.time(); cur = c.execute("INSERT INTO tasks(title,agent,state,detail,created,updated) VALUES(?,?,?,?,?,?)", (t.title, "hermes", "blocked", "Hermes is not connected. Nothing was sent.", now, now)); audit(c, "aether", "hermes.delegate", str(cur.lastrowid), result="blocked_not_connected"); c.commit(); i = cur.lastrowid; c.close()
+    return {"id": i, "state": "blocked", "message": "Hermes is not connected. Nothing was sent."}
+@app.post("/stop-all")
+def stop_all(me=Depends(owner)):
+    c = db(); cur = c.execute("UPDATE tasks SET state='cancelled', updated=? WHERE state IN ('pending','queued','running','waiting_for_input')", (time.time(),)); audit(c, "owner", "stop_all", approved_by=me, detail=f"cancelled={cur.rowcount}"); c.commit(); n = cur.rowcount; c.close(); return {"cancelled": n}
+
+# ---- provider-independent chat gateway (OpenAI-compatible; default is the free keyless Pollinations endpoint) ----
+class ChatIn(BaseModel): conv: str = "default"; text: str
+SYS = "You are AETHER, a private voice assistant by SPX TECHNOLOGIES. Reply in the user's language, short, no markdown, no emoji. Say so when you cannot do something. Never claim an action you cannot perform."
+@app.post("/chat")
+async def chat(b: ChatIn, me=Depends(owner)):
+    url = os.environ.get("AETHER_LLM_URL", "https://text.pollinations.ai/openai"); key = os.environ.get("AETHER_LLM_KEY"); model = os.environ.get("AETHER_LLM_MODEL", "openai")
+    c = db(); hist = [dict(role=r["role"], content=r["text"]) for r in c.execute("SELECT role,text FROM messages WHERE conv=? ORDER BY id DESC LIMIT 12", (b.conv,))][::-1]
+    try:
+        async with httpx.AsyncClient(timeout=40) as h:
+            r = await h.post(url, headers={"Authorization": f"Bearer {key}"} if key else {}, json={"model": model, "messages": [{"role": "system", "content": SYS}, *hist, {"role": "user", "content": b.text}]})
+        r.raise_for_status(); a = r.json()["choices"][0]["message"]["content"].strip()
+    except Exception as e:
+        audit(c, "aether", "chat", b.conv, result="provider_error", detail=str(e)[:200]); c.close(); raise HTTPException(502, f"AI provider failed: {e}")
+    now = time.time(); c.execute("INSERT INTO messages(conv,role,text,ts) VALUES(?,?,?,?)", (b.conv, "user", b.text, now)); c.execute("INSERT INTO messages(conv,role,text,ts) VALUES(?,?,?,?)", (b.conv, "assistant", a, now)); c.commit(); c.close()
+    return {"reply": a}
