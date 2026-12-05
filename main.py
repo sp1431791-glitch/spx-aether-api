@@ -68,8 +68,8 @@ def audit(c, actor, action, target="", approved_by="", result="ok", detail=""):
 
 def _hash(pw, salt): return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
 def _sign(p: str) -> str: return hmac.new(SECRET.encode(), p.encode(), hashlib.sha256).hexdigest()
-def make_token(device_id: str) -> str:
-    body = base64.urlsafe_b64encode(json.dumps({"d": device_id, "e": int(time.time()) + SESSION_SECONDS}).encode()).decode()
+def make_token(device_id: str, ttl: Optional[int] = None) -> str:
+    body = base64.urlsafe_b64encode(json.dumps({"d": device_id, "e": int(time.time()) + (ttl or SESSION_SECONDS)}).encode()).decode()
     return body + "." + _sign(body)
 def owner(authorization: Optional[str] = Header(None)):
     if not authorization or not authorization.startswith("Bearer "): raise HTTPException(401, "Sign in required")
@@ -129,13 +129,19 @@ def setup(b: Setup):
 _fails = {}
 @app.post("/auth/login")
 def login(b: Login):
-    now = time.time(); f = [t for t in _fails.get("x", []) if now - t < 300]
-    if len(f) >= 5: raise HTTPException(429, "Too many attempts. Wait 5 minutes")
+    now = time.time(); f = [t for t in _fails.get("x", []) if now - t < 60]
+    if len(f) >= 10: raise HTTPException(429, "Too many wrong tries. Wait one minute and try again")
     c = db(); o = c.execute("SELECT * FROM owner").fetchone()
     if not o or not hmac.compare_digest(_hash(b.password, o["salt"]), o["hash"]):
         f.append(now); _fails["x"] = f; audit(c, "unknown", "auth.login", result="denied"); c.close(); raise HTTPException(401, "Wrong password")
     _fails["x"] = []; did = _new_device(c, b.device_name, b.kind); audit(c, "owner", "auth.login", did); c.close()
     return {"token": make_token(did), "device_id": did}
+
+@app.post("/devices/pair")
+def pair_device(me=Depends(owner)):
+    """Owner-only: issue a long-lived (180 day), revocable token for one phone. Used to pre-pair the APK so no password typing is needed."""
+    c = db(); did = _new_device(c, "Paired Android phone", "android"); audit(c, "owner", "device.pair", did, approved_by=me); c.close()
+    return {"token": make_token(did, 180 * 86400), "device_id": did}
 
 @app.get("/devices")
 def devices(_=Depends(owner)):
