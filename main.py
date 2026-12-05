@@ -71,7 +71,7 @@ def agency_report():
     if v: parts.append("Reviews: %s passed, %s failed." % (v.get("pass", 0), v.get("fail", 0)))
     if ag: parts.append("Agents: " + ", ".join("%s is %s" % (a.get("name"), a.get("state")) for a in ag) + ".")
     if not j.get("activity"): parts.append("There is no recent activity recorded.")
-    return {"ok": True, "generated_at": gen, "age_hours": age_h, "spoken": " ".join(parts)}
+    return {"ok": True, "generated_at": gen, "age_hours": age_h, "spoken": " ".join(parts), "data": {"todo": k.get("todo", [])[:5], "doing": k.get("doing", [])[:8], "done": k.get("done", [])[:5], "counts": {x: len(k.get(x, [])) for x in ("todo", "doing", "done")}, "verdicts": v, "agents": [{"name": a.get("name"), "state": a.get("state"), "detail": a.get("detail")} for a in ag]}}
 
 @app.get("/health")
 def health():
