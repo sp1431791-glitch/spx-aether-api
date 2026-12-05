@@ -52,6 +52,27 @@ def owner(authorization: Optional[str] = Header(None)):
 class Setup(BaseModel): password: str; setup_code: str = ""; device_name: str = "device"; kind: str = "android"
 class Login(BaseModel): password: str; device_name: str = "device"; kind: str = "android"
 
+@app.get("/agency/report")
+def agency_report():
+    """Public read-only summary of the SPX agency dashboard status.json. Real data only: reports errors and stale data honestly."""
+    import datetime
+    try:
+        r = httpx.get("https://spx-agency-os.onrender.com/status.json", timeout=45); r.raise_for_status(); j = r.json()
+    except Exception as e:
+        return {"ok": False, "spoken": "I could not reach the agency dashboard right now, so I have no report. " + type(e).__name__}
+    gen = j.get("generated_at", ""); age_h = None
+    try:
+        age_h = (datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))) - datetime.datetime.strptime(gen.replace(" IST", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))).total_seconds() / 3600
+    except Exception: pass
+    k = j.get("kanban", {}); v = j.get("verdicts", {}); ag = j.get("agents", [])
+    parts = ["Agency report from the dashboard, last updated " + (gen or "at an unknown time") + "."]
+    if age_h is not None and age_h > 6: parts.append("This data is about %d hours old, so it may be out of date." % age_h if age_h < 48 else "This data is about %d days old, so it may be out of date." % (age_h // 24))
+    parts.append("Tasks: %d to do, %d in progress or review, %d done." % (len(k.get("todo", [])), len(k.get("doing", [])), len(k.get("done", []))))
+    if v: parts.append("Reviews: %s passed, %s failed." % (v.get("pass", 0), v.get("fail", 0)))
+    if ag: parts.append("Agents: " + ", ".join("%s is %s" % (a.get("name"), a.get("state")) for a in ag) + ".")
+    if not j.get("activity"): parts.append("There is no recent activity recorded.")
+    return {"ok": True, "generated_at": gen, "age_hours": age_h, "spoken": " ".join(parts)}
+
 @app.get("/health")
 def health():
     c = db(); n = c.execute("SELECT COUNT(*) n FROM owner").fetchone()["n"]; c.close()
