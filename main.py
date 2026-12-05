@@ -232,3 +232,34 @@ async def chat(b: ChatIn, me=Depends(owner)):
         audit(c, "aether", "chat", b.conv, result="provider_error", detail=str(e)[:200]); c.close(); raise HTTPException(502, f"AI provider failed: {e}")
     now = time.time(); c.execute("INSERT INTO messages(conv,role,text,ts) VALUES(?,?,?,?)", (b.conv, "user", b.text, now)); c.execute("INSERT INTO messages(conv,role,text,ts) VALUES(?,?,?,?)", (b.conv, "assistant", a, now)); c.commit(); c.close()
     return {"reply": a}
+
+
+# ---- Research Studio: real Wikipedia search, cited summary written only from the fetched text ----
+class ResearchIn(BaseModel): query: str
+
+@app.post("/research")
+async def research(b: ResearchIn, me=Depends(owner)):
+    q = b.query.strip()[:200]
+    if not q: raise HTTPException(400, "Empty query")
+    api = "https://en.wikipedia.org/w/api.php"; hd = {"User-Agent": "AETHER/0.4 (https://github.com/sp1431791-glitch/spx-aether-api; research assistant) httpx"}
+    async with httpx.AsyncClient(timeout=30, headers=hd) as h:
+        try:
+            s = (await h.get(api, params={"action": "query", "list": "search", "srsearch": q, "format": "json", "srlimit": 4})).json()["query"]["search"]
+            ids = "|".join(str(x["pageid"]) for x in s)
+            ex = (await h.get(api, params={"action": "query", "prop": "extracts|info", "inprop": "url", "exintro": 1, "explaintext": 1, "exsentences": 6, "pageids": ids, "format": "json"})).json()["query"]["pages"] if ids else {}
+        except Exception as e:
+            return {"ok": False, "summary": "Research source (Wikipedia) was unreachable: " + type(e).__name__, "sources": []}
+    srcs = [{"n": i + 1, "title": ex[str(x["pageid"])]["title"], "url": ex[str(x["pageid"])]["fullurl"], "text": ex[str(x["pageid"])].get("extract", "")[:1200]} for i, x in enumerate(s) if str(x["pageid"]) in ex]
+    srcs = [x for x in srcs if x["text"]]
+    if not srcs: return {"ok": True, "summary": "I found no matching Wikipedia pages for that. Nothing was invented.", "sources": []}
+    ctx = "\n\n".join(f"[{x['n']}] {x['title']}: {x['text']}" for x in srcs)
+    url = os.environ.get("AETHER_LLM_URL", "https://text.pollinations.ai/openai"); key = os.environ.get("AETHER_LLM_KEY"); model = os.environ.get("AETHER_LLM_MODEL", "openai")
+    prompt = "Answer the question using ONLY the numbered sources. Cite like [1]. If the sources do not answer it, say so plainly. Max 120 words, plain text.\n\nQuestion: " + q + "\n\nSources:\n" + ctx
+    try:
+        async with httpx.AsyncClient(timeout=50) as h:
+            r = await h.post(url, headers={"Authorization": f"Bearer {key}"} if key else {}, json={"model": model, "messages": [{"role": "user", "content": prompt}]})
+        r.raise_for_status(); a = r.json()["choices"][0]["message"]["content"].strip(); note = ""
+    except Exception as e:
+        a = "The summary service failed, so here are the sources only."; note = type(e).__name__
+    c = db(); audit(c, "owner", "research", q[:80], approved_by=me, result="ok" if not note else "summary_failed"); c.close()
+    return {"ok": True, "summary": a, "basis": "Wikipedia intro text only, not the whole web", "sources": [{"n": x["n"], "title": x["title"], "url": x["url"]} for x in srcs]}
