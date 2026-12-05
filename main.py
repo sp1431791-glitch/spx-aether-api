@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, 
 CREATE TABLE IF NOT EXISTS memory(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, text TEXT, source TEXT, confidence TEXT, pinned INTEGER DEFAULT 0, archived INTEGER DEFAULT 0, created REAL);
 CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, payload TEXT, status TEXT DEFAULT 'pending', created REAL);
 CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, agent TEXT, state TEXT, detail TEXT, created REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, text TEXT, due REAL, done INTEGER DEFAULT 0, created REAL);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, role TEXT, text TEXT, ts REAL);
 """
 MEMORY_KINDS = {"personal", "project", "conversation", "long_term"}
@@ -287,6 +288,22 @@ async def _llm(msgs):
 _pub = {}
 DIAGRAM_SYS = "You draw diagrams as SVG. Reply with ONLY one standalone SVG document, viewBox 0 0 640 420, dark background #080D16, shapes in blue #4D9BFF and silver #B8C4D3, white text, labels in English, no scripts, no images, no purple, no emoji."
 class PubIn(BaseModel): kind: str = "chat"; text: str; history: list = []
+
+class NoteIn(BaseModel): kind: str = "note"; text: str; due: Optional[float] = None
+@app.post("/notes")
+def add_note(n: NoteIn, me=Depends(owner)):
+    if n.kind not in ("note", "reminder") or not n.text.strip() or len(n.text) > 2000: raise HTTPException(400, "Bad note")
+    if n.kind == "reminder" and not n.due: raise HTTPException(400, "A reminder needs a due time")
+    c = db(); cur = c.execute("INSERT INTO notes(kind,text,due,created) VALUES(?,?,?,?)", (n.kind, n.text.strip(), n.due, time.time())); i = cur.lastrowid; audit(c, "owner", "note." + n.kind, str(i)); c.commit(); c.close(); return {"id": i}
+@app.get("/notes")
+def list_notes(_=Depends(owner)):
+    c = db(); r = [dict(x) for x in c.execute("SELECT * FROM notes ORDER BY done ASC, CASE WHEN due IS NULL THEN 1 ELSE 0 END, due ASC, id DESC")]; c.close(); return r
+@app.post("/notes/{nid}/done")
+def done_note(nid: int, _=Depends(owner)):
+    c = db(); c.execute("UPDATE notes SET done=1 WHERE id=?", (nid,)); c.commit(); c.close(); return {"ok": True}
+@app.delete("/notes/{nid}")
+def del_note(nid: int, _=Depends(owner)):
+    c = db(); c.execute("DELETE FROM notes WHERE id=?", (nid,)); audit(c, "owner", "note.delete", str(nid)); c.commit(); c.close(); return {"ok": True}
 
 VOICES = {"hi-IN": "hi-IN-SwaraNeural", "en-IN": "en-IN-NeerjaNeural", "en-US": "en-US-AriaNeural", "en-GB": "en-GB-SoniaNeural"}
 _tts_hits: dict = {}
