@@ -263,3 +263,29 @@ async def research(b: ResearchIn, me=Depends(owner)):
         a = "The summary service failed, so here are the sources only."; note = type(e).__name__
     c = db(); audit(c, "owner", "research", q[:80], approved_by=me, result="ok" if not note else "summary_failed"); c.close()
     return {"ok": True, "summary": a, "basis": "Wikipedia intro text only, not the whole web", "sources": [{"n": x["n"], "title": x["title"], "url": x["url"]} for x in srcs]}
+
+
+# ---- public, rate-limited LLM relay: needed because the free LLM host refuses browser/WebView origins (Turnstile). No data access. ----
+_pub = {}
+DIAGRAM_SYS = "You draw diagrams as SVG. Reply with ONLY one standalone SVG document, viewBox 0 0 640 420, dark background #080D16, shapes in blue #4D9BFF and silver #B8C4D3, white text, labels in English, no scripts, no images, no purple, no emoji."
+class PubIn(BaseModel): kind: str = "chat"; text: str; history: list = []
+
+@app.post("/public/llm")
+async def public_llm(b: PubIn, x_forwarded_for: Optional[str] = Header(None)):
+    ip = (x_forwarded_for or "?").split(",")[0].strip(); now = time.time()
+    hits = [t for t in _pub.get(ip, []) if now - t < 3600]
+    if len(hits) >= 40: raise HTTPException(429, "Too many requests from this device. Try again later.")
+    _pub[ip] = hits + [now]
+    if b.kind not in ("chat", "diagram") or not b.text.strip() or len(b.text) > 800: raise HTTPException(400, "Bad request")
+    msgs = [{"role": "system", "content": SYS if b.kind == "chat" else DIAGRAM_SYS}]
+    if b.kind == "chat":
+        for m in b.history[-10:]:
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str): msgs.append({"role": m["role"], "content": m["content"][:800]})
+    msgs.append({"role": "user", "content": b.text})
+    url = os.environ.get("AETHER_LLM_URL", "https://text.pollinations.ai/openai"); key = os.environ.get("AETHER_LLM_KEY"); model = os.environ.get("AETHER_LLM_MODEL", "openai")
+    try:
+        async with httpx.AsyncClient(timeout=50) as h:
+            r = await h.post(url, headers={"Authorization": f"Bearer {key}"} if key else {}, json={"model": model, "messages": msgs})
+        r.raise_for_status(); return {"reply": r.json()["choices"][0]["message"]["content"].strip()}
+    except Exception as e:
+        raise HTTPException(502, "AI provider failed: " + type(e).__name__)
