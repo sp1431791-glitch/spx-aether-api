@@ -143,9 +143,21 @@ def tasks(_=Depends(owner)):
     c = db(); r = [dict(x) for x in c.execute("SELECT * FROM tasks ORDER BY id DESC")]; c.close(); return r
 @app.post("/delegate/hermes")
 def delegate(t: TaskIn, me=Depends(owner)):
-    """Never fakes success: no verified Hermes connector exists, so the task is recorded as blocked."""
-    c = db(); now = time.time(); cur = c.execute("INSERT INTO tasks(title,agent,state,detail,created,updated) VALUES(?,?,?,?,?,?)", (t.title, "hermes", "blocked", "Hermes is not connected. Nothing was sent.", now, now)); audit(c, "aether", "hermes.delegate", str(cur.lastrowid), result="blocked_not_connected"); c.commit(); i = cur.lastrowid; c.close()
-    return {"id": i, "state": "blocked", "message": "Hermes is not connected. Nothing was sent."}
+    """Real call to a Hermes gateway (OpenAI-compatible /v1/chat/completions) when AETHER_HERMES_URL and AETHER_HERMES_KEY are set.
+    Never fakes success: not configured -> blocked; call error -> failed with the real error."""
+    url = os.environ.get("AETHER_HERMES_URL", "").rstrip("/"); key = os.environ.get("AETHER_HERMES_KEY", "")
+    c = db(); now = time.time()
+    if not (url and key):
+        cur = c.execute("INSERT INTO tasks(title,agent,state,detail,created,updated) VALUES(?,?,?,?,?,?)", (t.title, "hermes", "blocked", "Hermes is not connected. Nothing was sent.", now, now)); audit(c, "aether", "hermes.delegate", str(cur.lastrowid), result="blocked_not_connected"); c.commit(); i = cur.lastrowid; c.close()
+        return {"id": i, "state": "blocked", "message": "Hermes is not connected. Nothing was sent."}
+    pre = "Task from AETHER owner. Do not message, email or contact any other person, do not spend money, and reply with a short plain-text result. Task: "
+    try:
+        r = httpx.post(url + "/v1/chat/completions", headers={"Authorization": "Bearer " + key}, json={"model": "hermes-agent", "messages": [{"role": "user", "content": pre + t.title}]}, timeout=90)
+        r.raise_for_status(); out = r.json()["choices"][0]["message"]["content"]; state, detail = "done", out[:2000]
+    except Exception as e:
+        state, detail = "failed", "Hermes call failed: " + type(e).__name__ + " " + str(getattr(getattr(e, "response", None), "status_code", ""))
+    cur = c.execute("INSERT INTO tasks(title,agent,state,detail,created,updated) VALUES(?,?,?,?,?,?)", (t.title, "hermes", state, detail, now, time.time())); audit(c, "aether", "hermes.delegate", str(cur.lastrowid), approved_by=me, result=state); c.commit(); i = cur.lastrowid; c.close()
+    return {"id": i, "state": state, "message": detail}
 @app.post("/stop-all")
 def stop_all(me=Depends(owner)):
     c = db(); cur = c.execute("UPDATE tasks SET state='cancelled', updated=? WHERE state IN ('pending','queued','running','waiting_for_input')", (time.time(),)); audit(c, "owner", "stop_all", approved_by=me, detail=f"cancelled={cur.rowcount}"); c.commit(); n = cur.rowcount; c.close(); return {"cancelled": n}
