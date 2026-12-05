@@ -309,6 +309,32 @@ def done_note(nid: int, _=Depends(owner)):
 def del_note(nid: int, _=Depends(owner)):
     c = db(); c.execute("DELETE FROM notes WHERE id=?", (nid,)); audit(c, "owner", "note.delete", str(nid)); c.commit(); c.close(); return {"ok": True}
 
+@app.get("/models/health")
+async def models_health():
+    """Live probe of each provider AETHER depends on. Real calls, real timings, real errors."""
+    out = []
+    t = time.time()
+    try:
+        r = await _llm([{"role": "user", "content": "Reply with the single word ok."}]); out.append({"name": "Language model", "detail": os.environ.get("AETHER_LLM_MODEL", "free default"), "ok": bool(r), "ms": int((time.time() - t) * 1000)})
+    except Exception as e: out.append({"name": "Language model", "detail": str(e)[:120], "ok": False, "ms": int((time.time() - t) * 1000)})
+    t = time.time()
+    try:
+        import edge_tts
+        n = 0
+        async for ch in edge_tts.Communicate("ok", VOICES["hi-IN"]).stream():
+            if ch["type"] == "audio": n += len(ch["data"])
+        out.append({"name": "Voice (text to speech)", "detail": VOICES["hi-IN"], "ok": n > 0, "ms": int((time.time() - t) * 1000)})
+    except Exception as e: out.append({"name": "Voice (text to speech)", "detail": str(e)[:120], "ok": False, "ms": int((time.time() - t) * 1000)})
+    t = time.time(); hu = os.environ.get("AETHER_HERMES_URL", "").rstrip("/")
+    if not hu: out.append({"name": "Hermes gateway", "detail": "not configured", "ok": False, "ms": 0})
+    else:
+        try:
+            async with httpx.AsyncClient(timeout=40) as cl: r = await cl.get(hu + "/v1/models", headers={"Authorization": "Bearer " + os.environ.get("AETHER_HERMES_KEY", "")})
+            out.append({"name": "Hermes gateway", "detail": "HTTP %d" % r.status_code, "ok": r.status_code == 200, "ms": int((time.time() - t) * 1000)})
+        except Exception as e: out.append({"name": "Hermes gateway", "detail": type(e).__name__, "ok": False, "ms": int((time.time() - t) * 1000)})
+    c = db(); c.execute("SELECT COUNT(*) FROM owner"); c.close(); out.append({"name": "Database", "detail": "Postgres" if DATABASE_URL else "SQLite", "ok": True, "ms": 0})
+    return {"checked_at": time.time(), "providers": out}
+
 VOICES = {"hi-IN": "hi-IN-SwaraNeural", "en-IN": "en-IN-NeerjaNeural", "en-US": "en-US-AriaNeural", "en-GB": "en-GB-SoniaNeural"}
 _tts_hits: dict = {}
 class TtsIn(BaseModel): text: str; lang: str = "hi-IN"
