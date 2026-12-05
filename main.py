@@ -49,7 +49,7 @@ def owner(authorization: Optional[str] = Header(None)):
     if not d or d["revoked"]: raise HTTPException(401, "Device revoked")
     return p["d"]
 
-class Setup(BaseModel): password: str; device_name: str = "device"; kind: str = "android"
+class Setup(BaseModel): password: str; setup_code: str = ""; device_name: str = "device"; kind: str = "android"
 class Login(BaseModel): password: str; device_name: str = "device"; kind: str = "android"
 
 @app.get("/health")
@@ -62,6 +62,8 @@ def _new_device(c, name, kind):
 
 @app.post("/auth/setup")
 def setup(b: Setup):
+    code = os.environ.get("AETHER_SETUP_CODE", "")
+    if not code or not hmac.compare_digest(b.setup_code, code): raise HTTPException(403, "Owner setup is locked. A setup code from the server operator is required")
     if len(b.password) < 10: raise HTTPException(400, "Password must be at least 10 characters")
     c = db()
     if c.execute("SELECT 1 FROM owner").fetchone(): c.close(); raise HTTPException(409, "Owner already set")
