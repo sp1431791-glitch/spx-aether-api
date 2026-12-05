@@ -8,6 +8,7 @@ from typing import Optional
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 import httpx
+from fastapi.responses import Response
 
 DB_PATH = os.environ.get("AETHER_DB", "aether.db")
 SECRET = os.environ.get("AETHER_SECRET") or secrets.token_hex(32)  # set AETHER_SECRET in production so sessions survive restarts
@@ -286,6 +287,29 @@ async def _llm(msgs):
 _pub = {}
 DIAGRAM_SYS = "You draw diagrams as SVG. Reply with ONLY one standalone SVG document, viewBox 0 0 640 420, dark background #080D16, shapes in blue #4D9BFF and silver #B8C4D3, white text, labels in English, no scripts, no images, no purple, no emoji."
 class PubIn(BaseModel): kind: str = "chat"; text: str; history: list = []
+
+VOICES = {"hi-IN": "hi-IN-SwaraNeural", "en-IN": "en-IN-NeerjaNeural", "en-US": "en-US-AriaNeural", "en-GB": "en-GB-SoniaNeural"}
+_tts_hits: dict = {}
+class TtsIn(BaseModel): text: str; lang: str = "hi-IN"
+
+@app.post("/tts")
+async def tts(b: TtsIn, x_forwarded_for: Optional[str] = Header(None)):
+    """Neural female voice (Microsoft Edge online voices through the free edge-tts library). Public, rate limited per IP."""
+    ip = (x_forwarded_for or "?").split(",")[0].strip(); now = time.time()
+    hits = [t for t in _tts_hits.get(ip, []) if now - t < 3600]
+    if len(hits) >= 200: raise HTTPException(429, "Too many voice requests. Try again later.")
+    _tts_hits[ip] = hits + [now]
+    text = b.text.strip()[:600]
+    if not text: raise HTTPException(400, "No text")
+    try:
+        import edge_tts
+        out = bytearray()
+        async for ch in edge_tts.Communicate(text, VOICES.get(b.lang, VOICES["hi-IN"])).stream():
+            if ch["type"] == "audio": out += ch["data"]
+        if not out: raise RuntimeError("empty audio")
+    except Exception as e:
+        raise HTTPException(502, "Voice service failed: " + str(e)[:120])
+    return Response(content=bytes(out), media_type="audio/mpeg")
 
 @app.post("/public/llm")
 async def public_llm(b: PubIn, x_forwarded_for: Optional[str] = Header(None)):
