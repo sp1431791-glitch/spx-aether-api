@@ -28,7 +28,32 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, conv T
 MEMORY_KINDS = {"personal", "project", "conversation", "long_term"}
 TASK_STATES = {"pending", "queued", "running", "waiting_for_input", "completed", "failed", "cancelled", "blocked"}
 
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+
+class _PG:
+    """Thin adapter so the same SQL runs on Postgres (persistent) or SQLite (tests, local)."""
+    def __init__(self, conn): self.c = conn
+    def execute(self, sql, params=()):
+        sql = sql.replace("?", "%s")
+        cur = self.c.cursor()
+        is_ins = sql.lstrip().upper().startswith("INSERT")
+        if is_ins and "RETURNING" not in sql.upper() and not sql.lstrip().upper().startswith("INSERT INTO DEVICES"): sql += " RETURNING id"
+        cur.execute(sql, tuple(params))
+        if is_ins and "RETURNING id" in sql:
+            row = cur.fetchone(); cur.lastrowid = row["id"] if row else None
+        return cur
+    def commit(self): self.c.commit()
+    def close(self): self.c.close()
+
 def db():
+    if DATABASE_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=False)
+        pg = _PG(conn)
+        for stmt in SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY").replace(" REAL", " DOUBLE PRECISION").split(";"):
+            if stmt.strip(): conn.execute(stmt)
+        conn.commit(); return pg
     c = sqlite3.connect(DB_PATH); c.row_factory = sqlite3.Row; c.executescript(SCHEMA); return c
 
 def audit(c, actor, action, target="", approved_by="", result="ok", detail=""):
