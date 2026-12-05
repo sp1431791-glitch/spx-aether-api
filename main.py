@@ -222,12 +222,9 @@ class ChatIn(BaseModel): conv: str = "default"; text: str
 SYS = "You are AETHER, a private voice assistant by SPX TECHNOLOGIES. Reply in the user's language, short, no markdown, no emoji. Say so when you cannot do something. Never claim an action you cannot perform."
 @app.post("/chat")
 async def chat(b: ChatIn, me=Depends(owner)):
-    url = os.environ.get("AETHER_LLM_URL", "https://text.pollinations.ai/openai"); key = os.environ.get("AETHER_LLM_KEY"); model = os.environ.get("AETHER_LLM_MODEL", "openai")
     c = db(); hist = [dict(role=r["role"], content=r["text"]) for r in c.execute("SELECT role,text FROM messages WHERE conv=? ORDER BY id DESC LIMIT 12", (b.conv,))][::-1]
     try:
-        async with httpx.AsyncClient(timeout=40) as h:
-            r = await h.post(url, headers={"Authorization": f"Bearer {key}"} if key else {}, json={"model": model, "messages": [{"role": "system", "content": SYS}, *hist, {"role": "user", "content": b.text}]})
-        r.raise_for_status(); a = r.json()["choices"][0]["message"]["content"].strip()
+        a = await _llm([{"role": "system", "content": SYS}, *hist, {"role": "user", "content": b.text}])
     except Exception as e:
         audit(c, "aether", "chat", b.conv, result="provider_error", detail=str(e)[:200]); c.close(); raise HTTPException(502, f"AI provider failed: {e}")
     now = time.time(); c.execute("INSERT INTO messages(conv,role,text,ts) VALUES(?,?,?,?)", (b.conv, "user", b.text, now)); c.execute("INSERT INTO messages(conv,role,text,ts) VALUES(?,?,?,?)", (b.conv, "assistant", a, now)); c.commit(); c.close()
@@ -253,17 +250,30 @@ async def research(b: ResearchIn, me=Depends(owner)):
     srcs = [x for x in srcs if x["text"]]
     if not srcs: return {"ok": True, "summary": "I found no matching Wikipedia pages for that. Nothing was invented.", "sources": []}
     ctx = "\n\n".join(f"[{x['n']}] {x['title']}: {x['text']}" for x in srcs)
-    url = os.environ.get("AETHER_LLM_URL", "https://text.pollinations.ai/openai"); key = os.environ.get("AETHER_LLM_KEY"); model = os.environ.get("AETHER_LLM_MODEL", "openai")
     prompt = "Answer the question using ONLY the numbered sources. Cite like [1]. If the sources do not answer it, say so plainly. Max 120 words, plain text.\n\nQuestion: " + q + "\n\nSources:\n" + ctx
     try:
-        async with httpx.AsyncClient(timeout=50) as h:
-            r = await h.post(url, headers={"Authorization": f"Bearer {key}"} if key else {}, json={"model": model, "messages": [{"role": "user", "content": prompt}]})
-        r.raise_for_status(); a = r.json()["choices"][0]["message"]["content"].strip(); note = ""
+        a = await _llm([{"role": "user", "content": prompt}]); note = ""
     except Exception as e:
         a = "The summary service failed, so here are the sources only."; note = type(e).__name__
     c = db(); audit(c, "owner", "research", q[:80], approved_by=me, result="ok" if not note else "summary_failed"); c.close()
     return {"ok": True, "summary": a, "basis": "Wikipedia intro text only, not the whole web", "sources": [{"n": x["n"], "title": x["title"], "url": x["url"]} for x in srcs]}
 
+
+
+async def _llm(msgs):
+    """Try the configured provider, then free keyless ones. Returns text or raises the last error."""
+    prov = []
+    if os.environ.get("AETHER_LLM_URL"): prov.append((os.environ["AETHER_LLM_URL"], os.environ.get("AETHER_LLM_KEY"), os.environ.get("AETHER_LLM_MODEL", "openai")))
+    prov += [("https://text.pollinations.ai/openai", None, "openai"), ("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", None, "Meta-Llama-3_3-70B-Instruct")]
+    last = None
+    for url, key, model in prov:
+        try:
+            async with httpx.AsyncClient(timeout=45) as h:
+                r = await h.post(url, headers={"Authorization": f"Bearer {key}"} if key else {}, json={"model": model, "messages": msgs})
+            r.raise_for_status(); t = r.json()["choices"][0]["message"]["content"].strip()
+            if t: return t
+        except Exception as e: last = e
+    raise last or RuntimeError("no provider")
 
 # ---- public, rate-limited LLM relay: needed because the free LLM host refuses browser/WebView origins (Turnstile). No data access. ----
 _pub = {}
@@ -282,10 +292,7 @@ async def public_llm(b: PubIn, x_forwarded_for: Optional[str] = Header(None)):
         for m in b.history[-10:]:
             if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str): msgs.append({"role": m["role"], "content": m["content"][:800]})
     msgs.append({"role": "user", "content": b.text})
-    url = os.environ.get("AETHER_LLM_URL", "https://text.pollinations.ai/openai"); key = os.environ.get("AETHER_LLM_KEY"); model = os.environ.get("AETHER_LLM_MODEL", "openai")
     try:
-        async with httpx.AsyncClient(timeout=50) as h:
-            r = await h.post(url, headers={"Authorization": f"Bearer {key}"} if key else {}, json={"model": model, "messages": msgs})
-        r.raise_for_status(); return {"reply": r.json()["choices"][0]["message"]["content"].strip()}
+        return {"reply": await _llm(msgs)}
     except Exception as e:
-        raise HTTPException(502, "AI provider failed: " + type(e).__name__)
+        raise HTTPException(502, "AI provider failed: " + type(e).__name__ + " " + str(getattr(getattr(e, "response", None), "status_code", "")))
