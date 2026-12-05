@@ -265,15 +265,16 @@ async def _llm(msgs):
     prov = []
     if os.environ.get("AETHER_LLM_URL"): prov.append((os.environ["AETHER_LLM_URL"], os.environ.get("AETHER_LLM_KEY"), os.environ.get("AETHER_LLM_MODEL", "openai")))
     prov += [("https://text.pollinations.ai/openai", None, "openai"), ("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions", None, "Meta-Llama-3_3-70B-Instruct")]
-    last = None
+    errs = []
     for url, key, model in prov:
         try:
             async with httpx.AsyncClient(timeout=45) as h:
                 r = await h.post(url, headers={"Authorization": f"Bearer {key}"} if key else {}, json={"model": model, "messages": msgs})
             r.raise_for_status(); t = r.json()["choices"][0]["message"]["content"].strip()
             if t: return t
-        except Exception as e: last = e
-    raise last or RuntimeError("no provider")
+        except Exception as e:
+            errs.append(url.split('/')[2].split('.')[0] + ":" + str(getattr(getattr(e, 'response', None), 'status_code', type(e).__name__)))
+    raise RuntimeError("; ".join(errs) or "no provider")
 
 # ---- public, rate-limited LLM relay: needed because the free LLM host refuses browser/WebView origins (Turnstile). No data access. ----
 _pub = {}
@@ -295,4 +296,4 @@ async def public_llm(b: PubIn, x_forwarded_for: Optional[str] = Header(None)):
     try:
         return {"reply": await _llm(msgs)}
     except Exception as e:
-        raise HTTPException(502, "AI provider failed: " + type(e).__name__ + " " + str(getattr(getattr(e, "response", None), "status_code", "")))
+        raise HTTPException(502, "AI provider failed: " + str(e)[:200])
