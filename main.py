@@ -286,6 +286,10 @@ async def _llm(msgs):
 
 # ---- public, rate-limited LLM relay: needed because the free LLM host refuses browser/WebView origins (Turnstile). No data access. ----
 _pub = {}
+AGENT_SYS = ("You are AETHER, a warm, caring, friendly woman who is a personal assistant inside an Android app. The app CAN open apps, search Google, search or play on YouTube, open maps and directions, set timers and alarms, set reminders and save notes: it does these from your JSON. NEVER say you cannot open apps or search. "
+ "Reply with ONLY one JSON object, no markdown: {\"action\": one of chat|open_app|search_web|youtube|maps|timer|alarm|reminder|note, \"app\": app name (open_app only), \"query\": the topic to search, place, note or reminder text, \"seconds\": integer (timer, or reminder delay), \"hour\": 0-23, \"minute\": 0-59, \"reply\": short warm spoken reply}. "
+ "If the user asks to open an app AND search inside it (for example open YouTube and search X) use youtube with query X, extracting only the topic. If the request is unclear, use chat and ask one short clarifying question, or do the nearest sensible action. For ordinary conversation use chat. "
+ "Language of reply: if the user spoke Hindi or Hinglish (even in Roman letters) write reply in Devanagari Hindi with feminine verbs, using aap; if the user spoke English write English. The reply is spoken aloud: 1 or 2 sentences, no emoji, no markdown. Keep query in the words the user used. Never claim an action you cannot perform.")
 DIAGRAM_SYS = "You draw diagrams as SVG. Reply with ONLY one standalone SVG document, viewBox 0 0 640 420, dark background #080D16, shapes in blue #4D9BFF and silver #B8C4D3, white text, labels in English, no scripts, no images, no purple, no emoji."
 class PubIn(BaseModel): kind: str = "chat"; text: str; history: list = []
 
@@ -334,13 +338,21 @@ async def public_llm(b: PubIn, x_forwarded_for: Optional[str] = Header(None)):
     hits = [t for t in _pub.get(ip, []) if now - t < 3600]
     if len(hits) >= 40: raise HTTPException(429, "Too many requests from this device. Try again later.")
     _pub[ip] = hits + [now]
-    if b.kind not in ("chat", "diagram") or not b.text.strip() or len(b.text) > 800: raise HTTPException(400, "Bad request")
-    msgs = [{"role": "system", "content": SYS if b.kind == "chat" else DIAGRAM_SYS}]
-    if b.kind == "chat":
+    if b.kind not in ("chat", "diagram", "agent") or not b.text.strip() or len(b.text) > 800: raise HTTPException(400, "Bad request")
+    msgs = [{"role": "system", "content": SYS if b.kind == "chat" else AGENT_SYS if b.kind == "agent" else DIAGRAM_SYS}]
+    if b.kind in ("chat", "agent"):
         for m in b.history[-10:]:
             if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str): msgs.append({"role": m["role"], "content": m["content"][:800]})
     msgs.append({"role": "user", "content": b.text})
     try:
-        return {"reply": await _llm(msgs)}
+        out = await _llm(msgs)
     except Exception as e:
         raise HTTPException(502, "AI provider failed: " + str(e)[:200])
+    if b.kind == "agent":
+        try:
+            j = json.loads(out[out.index("{"):out.rindex("}") + 1])
+            if not isinstance(j, dict) or not str(j.get("reply", "")).strip(): raise ValueError("no reply")
+            return {k: j.get(k) for k in ("action", "app", "query", "seconds", "hour", "minute", "reply")}
+        except Exception:
+            return {"action": "chat", "reply": out.strip()}
+    return {"reply": out}
