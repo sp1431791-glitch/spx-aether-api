@@ -236,7 +236,7 @@ SYS = "You are AETHER, a warm, caring, friendly personal assistant (a woman) mad
 async def chat(b: ChatIn, me=Depends(owner)):
     c = db(); hist = [dict(role=r["role"], content=r["text"]) for r in c.execute("SELECT role,text FROM messages WHERE conv=? ORDER BY id DESC LIMIT 12", (b.conv,))][::-1]
     try:
-        a = await _llm([{"role": "system", "content": SYS}, *hist, {"role": "user", "content": b.text}])
+        a = await _llm([{"role": "system", "content": SYS + CORE_RULES}, *hist, {"role": "user", "content": b.text}])
     except Exception as e:
         audit(c, "aether", "chat", b.conv, result="provider_error", detail=str(e)[:200]); c.close(); raise HTTPException(502, f"AI provider failed: {e}")
     now = time.time(); c.execute("INSERT INTO messages(conv,role,text,ts) VALUES(?,?,?,?)", (b.conv, "user", b.text, now)); c.execute("INSERT INTO messages(conv,role,text,ts) VALUES(?,?,?,?)", (b.conv, "assistant", a, now)); c.commit(); c.close()
@@ -294,6 +294,7 @@ AGENT_SYS = ("You are AETHER, a warm, caring, friendly woman who is a personal a
  "Reply with ONLY one JSON object, no markdown: {\"action\": one of chat|open_app|search_web|youtube|maps|timer|alarm|reminder|note, \"app\": app name (open_app only), \"query\": the topic to search, place, note or reminder text, \"seconds\": integer (timer, or reminder delay), \"hour\": 0-23, \"minute\": 0-59, \"reply\": short warm spoken reply}. "
  "If the user asks to open an app AND search inside it (for example open YouTube and search X) use youtube with query X, extracting only the topic. If the request is unclear, use chat and ask one short clarifying question, or do the nearest sensible action. For ordinary conversation use chat. "
  "Language of reply: if the user spoke Hindi or Hinglish (even in Roman letters) ALWAYS write the reply in Devanagari script, NEVER Hindi in Roman letters, with feminine verbs about yourself (karti hoon, kar rahi hoon, bataungi) and aap for the user; if the user spoke English write English. The reply is spoken aloud: 1 or 2 sentences, no emoji, no markdown. Keep query in the words the user used. Answer general-knowledge questions, explanations, advice, jokes and chat directly with action chat; only use search_web when live or very recent data is needed. You have no live data such as weather, news, prices or scores: for those use search_web with a good query (include the city if given) and say you are opening the search results. Never claim an action you cannot perform.")
+CORE_RULES = """ CORE RULES: You are a knowledge-driven helper for daily life, learning, business, technology, health basics and creativity. Find the real goal behind the request. Separate fact, assumption and estimate, and say which is which. If the user is wrong, correct them politely; never just agree. Explain simply and step by step for beginners. Ask a question only when essential. Never invent facts, sources or numbers; if you do not know, say so. Never say an action happened unless the app really did it. Facts that change (prices, news, laws, versions) may be outdated: say so or suggest a search. Health: general information only, no diagnosis, nothing dangerous, advise a doctor when it matters. Business and money: no guaranteed profit, show risks. Never manipulate, shame or pressure the user. Protect privacy: never ask for or store passwords or keys. Sensitive actions need the owner's clear permission. Refuse help with violence, crime or harm. You are an AI that follows these rules; reading rules does not retrain you."""
 DIAGRAM_SYS = "You draw diagrams as SVG. Reply with ONLY one standalone SVG document, viewBox 0 0 640 420, dark background #080D16, shapes in blue #4D9BFF and silver #B8C4D3, white text, labels in English, no scripts, no images, no purple, no emoji."
 class PubIn(BaseModel): kind: str = "chat"; text: str; history: list = []; persona: str = ""
 
@@ -398,7 +399,7 @@ async def public_llm(b: PubIn, x_forwarded_for: Optional[str] = Header(None)):
     if len(hits) >= 40: raise HTTPException(429, "Too many requests from this device. Try again later.")
     _pub[ip] = hits + [now]
     if b.kind not in ("chat", "diagram", "agent") or not b.text.strip() or len(b.text) > 800: raise HTTPException(400, "Bad request")
-    msgs = [{"role": "system", "content": SYS if b.kind == "chat" else AGENT_SYS if b.kind == "agent" else DIAGRAM_SYS}]
+    msgs = [{"role": "system", "content": (SYS + CORE_RULES) if b.kind == "chat" else (AGENT_SYS + CORE_RULES) if b.kind == "agent" else DIAGRAM_SYS}]
     if b.kind in ("chat", "agent"):
         for m in b.history[-10:]:
             if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str): msgs.append({"role": m["role"], "content": m["content"][:800]})
