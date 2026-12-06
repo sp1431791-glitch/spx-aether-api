@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS memory(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEX
 CREATE TABLE IF NOT EXISTS proposals(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, payload TEXT, status TEXT DEFAULT 'pending', created REAL);
 CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT, agent TEXT, state TEXT, detail TEXT, created REAL, updated REAL);
 CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, text TEXT, due REAL, done INTEGER DEFAULT 0, created REAL);
+CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, name TEXT, body TEXT, created REAL);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, role TEXT, text TEXT, ts REAL);
 """
 MEMORY_KINDS = {"personal", "project", "conversation", "long_term"}
@@ -291,7 +292,7 @@ AGENT_SYS = ("You are AETHER, a warm, caring, friendly woman who is a personal a
  "If the user asks to open an app AND search inside it (for example open YouTube and search X) use youtube with query X, extracting only the topic. If the request is unclear, use chat and ask one short clarifying question, or do the nearest sensible action. For ordinary conversation use chat. "
  "Language of reply: if the user spoke Hindi or Hinglish (even in Roman letters) ALWAYS write the reply in Devanagari script, NEVER Hindi in Roman letters, with feminine verbs about yourself (karti hoon, kar rahi hoon, bataungi) and aap for the user; if the user spoke English write English. The reply is spoken aloud: 1 or 2 sentences, no emoji, no markdown. Keep query in the words the user used. Answer general-knowledge questions, explanations, advice, jokes and chat directly with action chat; only use search_web when live or very recent data is needed. You have no live data such as weather, news, prices or scores: for those use search_web with a good query (include the city if given) and say you are opening the search results. Never claim an action you cannot perform.")
 DIAGRAM_SYS = "You draw diagrams as SVG. Reply with ONLY one standalone SVG document, viewBox 0 0 640 420, dark background #080D16, shapes in blue #4D9BFF and silver #B8C4D3, white text, labels in English, no scripts, no images, no purple, no emoji."
-class PubIn(BaseModel): kind: str = "chat"; text: str; history: list = []
+class PubIn(BaseModel): kind: str = "chat"; text: str; history: list = []; persona: str = ""
 
 class NoteIn(BaseModel): kind: str = "note"; text: str; due: Optional[float] = None
 @app.post("/notes")
@@ -335,6 +336,35 @@ async def models_health():
     c = db(); c.execute("SELECT COUNT(*) FROM owner"); c.close(); out.append({"name": "Database", "detail": "Postgres" if DATABASE_URL else "SQLite", "ok": True, "ms": 0})
     return {"checked_at": time.time(), "providers": out}
 
+ITEM_KINDS = {"skill", "project", "file", "character", "workflow"}
+class ItemIn(BaseModel): name: str; body: str = ""
+@app.get("/items/{kind}")
+def items_list(kind: str, _=Depends(owner)):
+    if kind not in ITEM_KINDS: raise HTTPException(404, "Unknown kind")
+    c = db(); r = [dict(x) for x in c.execute("SELECT id,name,body,created FROM items WHERE kind=? ORDER BY id DESC", (kind,))]; c.close(); return r
+@app.post("/items/{kind}")
+def items_add(kind: str, i: ItemIn, _=Depends(owner)):
+    if kind not in ITEM_KINDS: raise HTTPException(404, "Unknown kind")
+    if not i.name.strip() or len(i.name) > 120 or len(i.body) > 200_000: raise HTTPException(400, "Bad item")
+    c = db()
+    if kind == "character": c.execute("DELETE FROM items WHERE kind='character'")
+    cur = c.execute("INSERT INTO items(kind,name,body,created) VALUES(?,?,?,?)", (kind, i.name.strip(), i.body, time.time())); n = cur.lastrowid; audit(c, "owner", "item." + kind, str(n)); c.commit(); c.close(); return {"id": n}
+@app.delete("/items/{kind}/{iid}")
+def items_del(kind: str, iid: int, _=Depends(owner)):
+    c = db(); c.execute("DELETE FROM items WHERE kind=? AND id=?", (kind, iid)); audit(c, "owner", "item.delete." + kind, str(iid)); c.commit(); c.close(); return {"ok": True}
+class RunIn(BaseModel): steps: list; input: str = ""
+@app.post("/workflows/run")
+async def run_steps(r: RunIn, _=Depends(owner)):
+    """Run instructions in order; each step receives the previous output. Real LLM calls; stops at the first error and says which step failed."""
+    if not r.steps or len(r.steps) > 6 or len(r.input) > 6000: raise HTTPException(400, "Use 1 to 6 steps and up to 6000 characters of input")
+    cur = r.input; outs = []
+    for n, s in enumerate(r.steps, 1):
+        if not isinstance(s, str) or not s.strip(): raise HTTPException(400, "Step %d is empty" % n)
+        try: cur = await _llm([{"role": "system", "content": "Follow the instruction on the given text. Reply with only the result, plain text, no markdown."}, {"role": "user", "content": "Instruction: " + s[:1500] + "\n\nText:\n" + cur[:6000]}])
+        except Exception as e: raise HTTPException(502, "Step %d failed: %s" % (n, str(e)[:150]))
+        outs.append(cur)
+    return {"outputs": outs, "result": cur}
+
 VOICES = {"hi-IN": "hi-IN-SwaraNeural", "en-IN": "en-IN-NeerjaNeural", "en-US": "en-US-AriaNeural", "en-GB": "en-GB-SoniaNeural"}
 _tts_hits: dict = {}
 class TtsIn(BaseModel): text: str; lang: str = "hi-IN"
@@ -369,6 +399,7 @@ async def public_llm(b: PubIn, x_forwarded_for: Optional[str] = Header(None)):
     if b.kind in ("chat", "agent"):
         for m in b.history[-10:]:
             if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str): msgs.append({"role": m["role"], "content": m["content"][:800]})
+    if b.kind in ("chat", "agent") and b.persona.strip(): msgs[0]["content"] += " The owner asked for this personality and style, follow it: " + b.persona.strip()[:500]
     msgs.append({"role": "user", "content": b.text})
     try:
         out = await _llm(msgs)
