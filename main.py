@@ -101,14 +101,17 @@ def agency_report():
     try:
         age_h = (datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30))) - datetime.datetime.strptime(gen.replace(" IST", ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone(datetime.timedelta(hours=5, minutes=30)))).total_seconds() / 3600
     except Exception: pass
-    k = j.get("kanban", {}); v = j.get("verdicts", {}); ag = j.get("agents", [])
+    k = j.get("kanban") or {}; v = j.get("verdicts") or {}; ag = j.get("agents") or []
+    def cnt(x): return len(x) if isinstance(x, list) else (x if isinstance(x, int) else 0)
+    def lst(x): return x if isinstance(x, list) else []
+    k = dict(k); k["doing"] = lst(k.get("doing")) if isinstance(k.get("doing"), list) else None; _n = {"todo": cnt((j.get("kanban") or {}).get("todo")), "doing": cnt((j.get("kanban") or {}).get("doing")) + cnt((j.get("kanban") or {}).get("review")), "done": cnt((j.get("kanban") or {}).get("done"))}
     parts = ["Agency report from the dashboard, last updated " + (gen or "at an unknown time") + "."]
     if age_h is not None and age_h > 6: parts.append("This data is about %d hours old, so it may be out of date." % age_h if age_h < 48 else "This data is about %d days old, so it may be out of date." % (age_h // 24))
-    parts.append("Tasks: %d to do, %d in progress or review, %d done." % (len(k.get("todo", [])), len(k.get("doing", [])), len(k.get("done", []))))
+    parts.append("Tasks: %d to do, %d in progress or review, %d done." % (_n["todo"], _n["doing"], _n["done"]))
     if v: parts.append("Reviews: %s passed, %s failed." % (v.get("pass", 0), v.get("fail", 0)))
     if ag: parts.append("Agents: " + ", ".join("%s is %s" % (a.get("name"), a.get("state")) for a in ag) + ".")
     if not j.get("activity"): parts.append("There is no recent activity recorded.")
-    return {"ok": True, "generated_at": gen, "age_hours": age_h, "spoken": " ".join(parts), "data": {"todo": k.get("todo", [])[:5], "doing": k.get("doing", [])[:8], "done": k.get("done", [])[:5], "counts": {x: len(k.get(x, [])) for x in ("todo", "doing", "done")}, "verdicts": v, "agents": [{"name": a.get("name"), "state": a.get("state"), "detail": a.get("detail")} for a in ag]}}
+    return {"ok": True, "generated_at": gen, "age_hours": age_h, "spoken": " ".join(parts), "data": {"todo": lst((j.get("kanban") or {}).get("todo"))[:5], "doing": lst((j.get("kanban") or {}).get("doing"))[:8], "done": lst((j.get("kanban") or {}).get("done"))[:5], "counts": _n, "verdicts": v, "agents": [{"name": a.get("name"), "state": a.get("state"), "detail": a.get("detail")} for a in ag]}}
 
 @app.get("/health")
 def health():
