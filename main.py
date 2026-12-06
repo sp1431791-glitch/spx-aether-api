@@ -105,11 +105,11 @@ def agency_report():
     def cnt(x): return len(x) if isinstance(x, list) else (x if isinstance(x, int) else 0)
     def lst(x): return x if isinstance(x, list) else []
     k = dict(k); k["doing"] = lst(k.get("doing")) if isinstance(k.get("doing"), list) else None; _n = {"todo": cnt((j.get("kanban") or {}).get("todo")), "doing": cnt((j.get("kanban") or {}).get("doing")) + cnt((j.get("kanban") or {}).get("review")), "done": cnt((j.get("kanban") or {}).get("done"))}
-    parts = ["Agency report from the dashboard, last updated " + (gen or "at an unknown time") + "."]
+    parts = ["Agency report, last known snapshot from the dashboard, updated " + (gen or "at an unknown time") + "."]
     if age_h is not None and age_h > 6: parts.append("This data is about %d hours old, so it may be out of date." % age_h if age_h < 48 else "This data is about %d days old, so it may be out of date." % (age_h // 24))
     parts.append("Tasks: %d to do, %d in progress or review, %d done." % (_n["todo"], _n["doing"], _n["done"]))
     if v: parts.append("Reviews: %s passed, %s failed." % (v.get("pass", 0), v.get("fail", 0)))
-    if ag: parts.append("Agents: " + ", ".join("%s is %s" % (a.get("name"), a.get("state")) for a in ag) + ".")
+    if ag: parts.append("Agents as of that snapshot, not live health: " + ", ".join("%s is %s" % (a.get("name"), a.get("state")) for a in ag) + ".")
     if not j.get("activity"): parts.append("There is no recent activity recorded.")
     return {"ok": True, "generated_at": gen, "age_hours": age_h, "spoken": " ".join(parts), "data": {"todo": lst((j.get("kanban") or {}).get("todo"))[:5], "doing": lst((j.get("kanban") or {}).get("doing"))[:8], "done": lst((j.get("kanban") or {}).get("done"))[:5], "counts": _n, "verdicts": v, "agents": [{"name": a.get("name"), "state": a.get("state"), "detail": a.get("detail")} for a in ag]}}
 
