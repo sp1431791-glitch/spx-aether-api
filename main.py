@@ -396,7 +396,7 @@ async def tts(b: TtsIn, x_forwarded_for: Optional[str] = Header(None)):
 async def public_llm(b: PubIn, x_forwarded_for: Optional[str] = Header(None)):
     ip = (x_forwarded_for or "?").split(",")[0].strip(); now = time.time()
     hits = [t for t in _pub.get(ip, []) if now - t < 3600]
-    if len(hits) >= 40: raise HTTPException(429, "Too many requests from this device. Try again later.")
+    if len(hits) >= 240: raise HTTPException(429, "Too many requests from this device. Try again later.")
     _pub[ip] = hits + [now]
     if b.kind not in ("chat", "diagram", "agent") or not b.text.strip() or len(b.text) > 800: raise HTTPException(400, "Bad request")
     msgs = [{"role": "system", "content": (SYS + CORE_RULES) if b.kind == "chat" else (AGENT_SYS + CORE_RULES) if b.kind == "agent" else DIAGRAM_SYS}]
